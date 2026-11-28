@@ -28,23 +28,505 @@ jobs:
         if: ${{ (github.event.inputs.network_mode || 'warp') == 'warp' }}
         shell: pwsh
         run: |
-          $warpUrl = "https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi"
-          curl.exe -fsSL -o warp.msi $warpUrl
+          curl.exe -fsSL -o warp.msi "https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi"
           Start-Process msiexec.exe -ArgumentList '/i warp.msi /quiet /norestart ONBOARDING="false"' -Wait
           Start-Service -Name "CloudflareWARP" -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 4
-
           $warp = "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"
           if (-not (Test-Path $warp)) {
-            Write-Host "[!] warp-cli.exe not found; script will fall back to direct mode."
+            Write-Host "[!] warp-cli.exe not found; falling back to direct mode."
             exit 0
           }
-
           & $warp --accept-tos registration new 2>&1 | Out-Host
           & $warp --accept-tos mode proxy 2>&1 | Out-Host
           & $warp --accept-tos proxy port 40000 2>&1 | Out-Host
           & $warp --accept-tos connect 2>&1 | Out-Host
-
-          for ($i = 0; $i -lt 10; $i++) {$trace = curl.exe -s --max-time 4 --socks5 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace
+          for ($i = 0; $i -lt 10; $i++) {
+            $trace = curl.exe -s --max-time 4 --socks5 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace
             if ($trace -match "warp=on") {
-              Write-Host
+              Write-Host "[+] Cloudflare WARP proxy connected on 127.0.0.1:40000"
+              $trace | Select-String -Pattern "^(ip|loc|warp)=" | Out-Host
+              exit 0
+            }
+            Start-Sleep -Seconds 2
+          }
+          Write-Host "[!] WARP did not report warp=on in time; falling back to direct mode."
+
+      - name: Install Python Dependencies
+        run: python -m pip install DrissionPage pproxy
+
+      - name: Run Adsterra Human-Like Automation
+        shell: python
+        env:
+          TARGET_URL: ${{ github.event.inputs.target_url }}
+          CLICK_MODE: ${{ github.event.inputs.click_mode }}
+          NETWORK_MODE: ${{ github.event.inputs.network_mode || 'warp' }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          PYTHONUTF8: '1'
+          PYTHONUNBUFFERED: '1'
+        run: |
+          import os, sys, time, json, random, shutil, socket, subprocess, urllib.request
+          from urllib.parse import urlparse, unquote
+          from DrissionPage import ChromiumPage, ChromiumOptions
+
+          TARGET_URL = os.environ['TARGET_URL'].strip()
+          TARGET_HOST = (urlparse(TARGET_URL).hostname or '').lower()
+          CLICK_MODE = os.environ.get('CLICK_MODE', 'all').strip().lower()
+          NETWORK_MODE = os.environ.get('NETWORK_MODE', 'warp').strip().lower()
+          RAW_PROXY_URL = os.environ.get('PROXY_URL', '').strip()
+
+          IS_DEEP_RUN = random.random() < 0.25
+          MAX_RUNTIME = 125 if IS_DEEP_RUN else 95
+          START_TIME = time.time()
+          CUR_X, CUR_Y = 300.0, 220.0
+          LOCAL_PROXY_PORT = 8888
+          LOCAL_PROXY_ADDR = f'http://127.0.0.1:{LOCAL_PROXY_PORT}'
+
+          def time_left():
+              return MAX_RUNTIME - (time.time() - START_TIME)
+
+          def port_open(host, port):
+              try:
+                  with socket.create_connection((host, port), timeout=1.0):
+                      return True
+              except OSError:
+                  return False
+
+          def build_pproxy_remote(raw_url):
+              if '://' not in raw_url:
+                  raw_url = 'http://' + raw_url
+              p = urlparse(raw_url)
+              scheme = (p.scheme or 'http').lower()
+              if scheme in ('socks5h', 'socks5'):
+                  scheme = 'socks5'
+              elif scheme == 'https':
+                  scheme = 'http+ssl'
+              elif scheme not in ('http', 'socks4'):
+                  scheme = 'http'
+              remote = f'{scheme}://{p.hostname}:{p.port}'
+              if p.username is not None:
+                  remote += f'#{unquote(p.username)}:{unquote(p.password or "")}'
+              return remote
+
+          def start_local_proxy_bridge(raw_url):
+              remote_uri = build_pproxy_remote(raw_url)
+              exe = shutil.which('pproxy')
+              cmd = [exe] if exe else [sys.executable, '-m', 'pproxy']
+              cmd += ['-l', f'http://127.0.0.1:{LOCAL_PROXY_PORT}', '-r', remote_uri]
+              proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+              for _ in range(28):
+                  if proc.poll() is not None:
+                      err = (proc.stderr.read() or b'').decode('utf-8', errors='ignore')
+                      raise RuntimeError(f'pproxy failed: {err}')
+                  if port_open('127.0.0.1', LOCAL_PROXY_PORT):
+                      return proc
+                  time.sleep(0.25)
+              proc.terminate()
+              raise RuntimeError('pproxy timed out waiting for port 8888.')
+
+          def check_exit_info(local_proxy=None):
+              handlers = [urllib.request.ProxyHandler({'http': local_proxy, 'https': local_proxy})] if local_proxy else []
+              opener = urllib.request.build_opener(*handlers)
+              headers = {'User-Agent': 'Mozilla/5.0'}
+              try:
+                  req = urllib.request.Request(
+                      'http://ip-api.com/json/?fields=status,query,country,isp,timezone',
+                      headers=headers,
+                  )
+                  with opener.open(req, timeout=12) as r:
+                      d = json.loads(r.read().decode('utf-8', errors='ignore'))
+                  if d.get('status') == 'success' and d.get('query'):
+                      return d['query'], d.get('country', 'Unknown'), d.get('isp', 'Unknown'), d.get('timezone', '')
+              except Exception:
+                  pass
+              return 'Unknown', 'Unknown', 'Unknown', ''
+
+          def ensure_landing_page(page, chosen_ref, max_attempts=2):
+              for load_try in range(1, max_attempts + 1):
+                  if load_try == 1:
+                      try:
+                          page.run_cdp('Page.navigate', url=TARGET_URL, referrer=chosen_ref)
+                      except Exception:
+                          page.get(TARGET_URL)
+                  else:
+                      print(f'[*] Reloading {TARGET_URL} (attempt {load_try}/{max_attempts})...', flush=True)
+                      page.get(TARGET_URL)
+
+                  deadline = time.time() + 20
+                  while time.time() < deadline and time_left() > 15:
+                      time.sleep(1.0)
+                      cur_url = (page.url or '').lower()
+                      try:
+                          slot_count = page.run_js("return document.querySelectorAll('.ad-slot-wrapper').length;") or 0
+                      except Exception:
+                          slot_count = 0
+
+                      if TARGET_HOST in cur_url and slot_count >= 4:
+                          return True
+
+                      if cur_url and cur_url != 'about:blank' and not cur_url.startswith('chrome') and TARGET_HOST not in cur_url:
+                          print(f'[!] Main tab redirected during load -> {page.url}', flush=True)
+                          break
+
+                  print(f'[!] Landing page not ready (try {load_try}) -> Title: "{page.title}" | URL: {page.url}', flush=True)
+              return False
+
+          def wait_for_banner_iframes(page, timeout_sec=12):
+              deadline = time.time() + timeout_sec
+              filled = 0
+              while time.time() < deadline and time_left() > 15:
+                  try:
+                      filled = page.run_js("""
+                      let count = 0;
+                      for (const w of document.querySelectorAll('.ad-slot-wrapper')) {
+                        for (const f of w.querySelectorAll('iframe')) {
+                          const r = f.getBoundingClientRect();
+                          if (r.width >= 120 && r.height >= 40) count++;
+                        }
+                      }
+                      return count;
+                      """) or 0
+                  except Exception:
+                      filled = 0
+                  if filled >= 4:
+                      time.sleep(random.uniform(1.0, 2.0))
+                      return filled
+                  time.sleep(1.2)
+              return filled
+
+          def cdp_click(page, tx, ty):
+              global CUR_X, CUR_Y
+              steps = random.randint(6, 10)
+              sx, sy = CUR_X, CUR_Y
+              for i in range(1, steps + 1):
+                  t = i / steps
+                  x = sx + (tx - sx) * t + random.uniform(-3, 3) * (1 - t)
+                  y = sy + (ty - sy) * t + random.uniform(-3, 3) * (1 - t)
+                  page.run_cdp('Input.dispatchMouseEvent', type='mouseMoved', x=x, y=y)
+                  time.sleep(random.uniform(0.012, 0.025))
+              page.run_cdp('Input.dispatchMouseEvent', type='mouseMoved', x=tx, y=ty)
+              time.sleep(random.uniform(0.04, 0.10))
+              page.run_cdp('Input.dispatchMouseEvent', type='mousePressed', x=tx, y=ty, button='left', buttons=1, clickCount=1)
+              time.sleep(random.uniform(0.03, 0.08))
+              page.run_cdp('Input.dispatchMouseEvent', type='mouseReleased', x=tx, y=ty, button='left', buttons=0, clickCount=1)
+              CUR_X, CUR_Y = tx, ty
+
+          def scroll_box(page, js_expr, min_w=20, min_h=15):
+              ok = page.run_js(f"const el={js_expr}; if(!el) return false; el.scrollIntoView({{behavior:'smooth',block:'center'}}); return true;")
+              if not ok:
+                  return None
+              time.sleep(random.uniform(0.75, 1.25))
+              box = page.run_js(f"const el={js_expr}; if(!el) return null; const r=el.getBoundingClientRect(); return {{l:r.left,t:r.top,w:r.width,h:r.height,vw:window.innerWidth,vh:window.innerHeight}};")
+              if not box or box['w'] < min_w or box['h'] < min_h:
+                  return None
+              if box['t'] + box['h'] <= 10 or box['t'] >= box['vh'] - 10:
+                  return None
+              return box
+
+          def click_box(page, box, label):
+              vl = max(10, box['l'])
+              vr = min(box['vw'] - 10, box['l'] + box['w'])
+              vt = max(80, box['t'])
+              vb = min(box['vh'] - 10, box['t'] + box['h'])
+              if vr - vl < 10 or vb - vt < 10:
+                  return False
+              tx = vl + (vr - vl) * random.uniform(0.30, 0.70)
+              ty = vt + (vb - vt) * random.uniform(0.30, 0.70)
+              print(f'[+] Clicking {label} at ({int(tx)}, {int(ty)}) [{int(box["w"])}x{int(box["h"])}]...', flush=True)
+              cdp_click(page, tx, ty)
+              return True
+
+          def dwell_tab(tab, url_str, long_dwell=False):
+              base = random.uniform(25.0, 36.0) if long_dwell else random.uniform(3.5, 5.5)
+              dwell = min(base, max(2.0, time_left() - 4.0))
+              tag = ' [DEEP]' if long_dwell else ''
+              print(f'[*] Ad opened ({url_str[:72]}) - dwelling {dwell:.1f}s{tag}...', flush=True)
+              elapsed = 0.0
+              while elapsed < dwell and time_left() > 2:
+                  step = min(random.uniform(2.0, 4.0) if long_dwell else dwell - elapsed, dwell - elapsed)
+                  time.sleep(step)
+                  elapsed += step
+                  if long_dwell:
+                      try:
+                          tab.run_cdp('Input.dispatchMouseEvent', type='mouseMoved', x=random.randint(240, 820), y=random.randint(200, 560))
+                          if random.random() < 0.45:
+                              tab.run_js(f"window.scrollBy({{top:{random.randint(80, 220)},behavior:'smooth'}});")
+                      except Exception:
+                          pass
+
+          def recover_main_tab_if_needed(page):
+              cur_url = (page.url or '').lower()
+              if TARGET_HOST not in cur_url:
+                  print(f'[!] Main tab drifted to {page.url} - recovering landing page...', flush=True)
+                  try:
+                      page.back()
+                      time.sleep(2.0)
+                  except Exception:
+                      pass
+                  if TARGET_HOST not in (page.url or '').lower():
+                      page.get(TARGET_URL)
+                      time.sleep(4.0)
+                      wait_for_banner_iframes(page, timeout_sec=8)
+
+          def handle_ads(page, main_tab, before_tabs, long_dwell=False, wait_sec=2.6):
+              handled = 0
+              new_tabs = []
+              deadline = time.time() + wait_sec
+              while time.time() < deadline:
+                  new_tabs = [t for t in page.tab_ids if t not in before_tabs]
+                  if new_tabs:
+                      break
+                  cur_host = (urlparse(page.url or '').hostname or '').lower()
+                  if TARGET_HOST and cur_host and cur_host != TARGET_HOST:
+                      break
+                  time.sleep(0.25)
+
+              for tid in new_tabs:
+                  try:
+                      ad_tab = page.get_tab(tid)
+                      page.activate_tab(tid)
+                      time.sleep(0.8)
+                      dwell_tab(ad_tab, ad_tab.url or 'about:blank', long_dwell=long_dwell)
+                      ad_tab.close()
+                      handled += 1
+                  except Exception as e:
+                      print(f'[!] Ad tab error: {e}', flush=True)
+
+              try:
+                  page.activate_tab(main_tab)
+              except Exception:
+                  pass
+
+              cur_url = page.url or ''
+              cur_host = (urlparse(cur_url).hostname or '').lower()
+              if TARGET_HOST and cur_host and cur_host != TARGET_HOST:
+                  dwell_tab(page, cur_url, long_dwell=long_dwell)
+                  handled += 1
+                  recover_main_tab_if_needed(page)
+
+              time.sleep(random.uniform(0.35, 0.7))
+              return handled
+
+          def check_social_bar(page, main_tab):
+              if time_left() <= 6:
+                  return 0
+              recover_main_tab_if_needed(page)
+              js = """
+              const skip = new Set(['main-navbar','mobile-drawer','mobile-drawer-overlay','quote-modal','detail-modal','guide-modal','legal-modal','toast-box']);
+              for (const el of document.querySelectorAll('body *')) {
+                if ((el.id && skip.has(el.id)) || el.closest('header,footer,main,#mobile-drawer,#quote-modal,#detail-modal,#guide-modal,#legal-modal,#toast-box')) continue;
+                const txt = (el.innerText || '').toLowerCase();
+                const meta = (String(el.className || '') + ' ' + String(el.id || '')).toLowerCase();
+                if (txt.includes('netlify') || meta.includes('netlify') || (el.querySelector && el.querySelector('a[href*="netlify"]'))) continue;
+                const st = getComputedStyle(el);
+                if (st.position !== 'fixed' || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.3) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width >= 150 && r.height >= 45 && r.width <= 620 && r.height <= 260 && r.top >= 0 && r.bottom <= window.innerHeight) {
+                  return {l:r.left, t:r.top, w:r.width, h:r.height, vw:window.innerWidth, vh:window.innerHeight, txt:txt.trim().slice(0,35)};
+                }
+              }
+              return null;
+              """
+              try:
+                  box = page.run_js(js)
+                  if box:
+                      before = set(page.tab_ids)
+                      if click_box(page, box, f'Social Bar ({box["txt"] or "popup"})'):
+                          return handle_ads(page, main_tab, before, long_dwell=False, wait_sec=2.2)
+              except Exception:
+                  pass
+              return 0
+
+          def click_slot(page, main_tab, idx, labels, deep_label):
+              recover_main_tab_if_needed(page)
+              ok = page.run_js(f"const w=document.querySelectorAll('.ad-slot-wrapper')[{idx}]; if(!w) return false; w.scrollIntoView({{behavior:'smooth',block:'center'}}); return true;")
+              if not ok:
+                  print(f'[*] Slot {idx + 1}: wrapper missing from DOM.', flush=True)
+                  return 0
+              time.sleep(random.uniform(1.0, 1.5))
+              targets = page.run_js(f"""
+              const w = document.querySelectorAll('.ad-slot-wrapper')[{idx}];
+              if (!w) return [];
+              const out = [];
+              for (const n of w.querySelectorAll('iframe')) {{
+                const r = n.getBoundingClientRect();
+                if (r.width >= 120 && r.height >= 40) out.push({{l:r.left,t:r.top,w:r.width,h:r.height,vw:window.innerWidth,vh:window.innerHeight}});
+              }}
+              return out;
+              """) or []
+              if not targets:
+                  print(f'[*] Slot {idx + 1}: no filled iframe rendered (skipping).', flush=True)
+                  return 0
+              opened = 0
+              for i, box in enumerate(targets[:len(labels)]):
+                  if time_left() <= 6:
+                      break
+                  before = set(page.tab_ids)
+                  if click_box(page, box, labels[i]):
+                      opened += handle_ads(page, main_tab, before, long_dwell=(IS_DEEP_RUN and labels[i] == deep_label))
+              return opened
+
+          # ================= MAIN EXECUTION =================
+          proxy_proc = None
+          use_local_proxy = False
+          exit_tz = ''
+          page = None
+          ads_opened = 0
+          page_loaded = False
+
+          try:
+              upstream = None
+              if NETWORK_MODE == 'proxy' and RAW_PROXY_URL:
+                  upstream = RAW_PROXY_URL
+              elif NETWORK_MODE == 'warp' and port_open('127.0.0.1', 40000):
+                  upstream = 'socks5://127.0.0.1:40000'
+
+              if upstream:
+                  try:
+                      proxy_proc = start_local_proxy_bridge(upstream)
+                      ip, country, isp, exit_tz = check_exit_info(LOCAL_PROXY_ADDR)
+                      if ip != 'Unknown':
+                          use_local_proxy = True
+                          print(f'[+] Active Route ({NETWORK_MODE.upper()}): IP {ip} | {country} | {isp} | TZ: {exit_tz or "default"}', flush=True)
+                      else:
+                          print('[!] Proxy check returned unknown IP; falling back to direct VM IP.', flush=True)
+                  except Exception as e:
+                      print(f'[!] Proxy bridge failed ({e}); falling back to direct VM IP.', flush=True)
+              else:
+                  ip, country, isp, exit_tz = check_exit_info(None)
+                  print(f'[*] Running Direct VM IP: {ip} | {country} | {isp}', flush=True)
+
+              for attempt in range(1, 4):
+                  try:
+                      co = ChromiumOptions().auto_port()
+                      if use_local_proxy:
+                          co.set_proxy(LOCAL_PROXY_ADDR)
+                      co.set_argument('--start-maximized')
+                      co.set_argument('--disable-popup-blocking')
+                      co.set_argument('--disable-notifications')
+                      co.set_argument('--no-first-run')
+                      co.set_argument('--no-default-browser-check')
+                      co.set_argument('--no-sandbox')
+                      co.set_argument('--disable-gpu')
+                      co.set_argument('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
+                      page = ChromiumPage(co)
+                      page.set.window.max()
+                      break
+                  except Exception as e:
+                      print(f'[!] Chrome launch attempt {attempt}/3 failed: {e}', flush=True)
+                      os.system('taskkill /F /IM chrome.exe >nul 2>&1')
+                      time.sleep(2)
+
+              if not page:
+                  raise RuntimeError('Failed to connect to Chrome after 3 attempts.')
+
+              if exit_tz:
+                  try:
+                      page.run_cdp('Emulation.setTimezoneOverride', timezoneId=exit_tz)
+                  except Exception:
+                      pass
+
+              chosen_ref = random.choice(['https://www.google.com/', 'https://www.facebook.com/', 'https://www.youtube.com/', 'https://t.co/'])
+              print(f'[*] Opening {TARGET_URL} | Mode: {CLICK_MODE} | Referer: {chosen_ref}', flush=True)
+
+              page_loaded = ensure_landing_page(page, chosen_ref, max_attempts=2)
+              if not page_loaded:
+                  page.get_screenshot(path='debug_failure.png')
+              else:
+                  filled_count = wait_for_banner_iframes(page, timeout_sec=12)
+                  print(f'[*] Live Page -> Title: "{page.title}" | URL: {page.url} | Filled iframes: {filled_count}', flush=True)
+
+                  diag = page.run_js("""
+                  const res = performance.getEntriesByType('resource').map(r=>r.name).filter(u=>/ahuramazda|brijmohan|asiaso|highperformanceformat|adsterra/i.test(u));
+                  const slots = Array.from(document.querySelectorAll('.ad-slot-wrapper')).map((s,i)=>({
+                    slot: i+1,
+                    iframes: Array.from(s.querySelectorAll('iframe')).map(f=>{const r=f.getBoundingClientRect(); return Math.round(r.width)+'x'+Math.round(r.height);})
+                  }));
+                  return {ad_scripts: res.length, slots};
+                  """)
+                  print(f'[*] Ad Diagnostics: {diag}', flush=True)
+
+                  main_tab = page.tab_id
+                  slot_keys = ['slot1', 'slot2', 'slot3_banner', 'slot3_direct', 'slot4_left', 'slot4_right']
+                  active = set(slot_keys) if CLICK_MODE == 'all' else set(random.sample(slot_keys, k=random.randint(3, 5)))
+                  deep_label = random.choice(['Slot 1 (728x90)', 'Slot 2 (468x60)', 'Slot 3 (300x250)', 'Slot 3 Direct Link', 'Slot 4 Left (160x300)', 'Slot 4 Right (160x600)'])
+
+                  hero_box = scroll_box(page, "document.querySelector('h1')")
+                  if hero_box and time_left() > 10:
+                      before = set(page.tab_ids)
+                      if click_box(page, hero_box, 'Hero Section (Popunder Check)'):
+                          ads_opened += handle_ads(page, main_tab, before, wait_sec=2.2)
+
+                  if 'slot1' in active and time_left() > 8:
+                      ads_opened += click_slot(page, main_tab, 0, ['Slot 1 (728x90)'], deep_label)
+
+                  if 'new message' in (page.title or '').lower() or random.random() < 0.5:
+                      ads_opened += check_social_bar(page, main_tab)
+
+                  if 'slot2' in active and time_left() > 8:
+                      ads_opened += click_slot(page, main_tab, 1, ['Slot 2 (468x60)'], deep_label)
+
+                  recover_main_tab_if_needed(page)
+                  page.run_js("const c=document.getElementById('calculator'); if(c) c.scrollIntoView({behavior:'smooth',block:'center'});")
+                  time.sleep(random.uniform(0.9, 1.5))
+
+                  if 'slot3_banner' in active and time_left() > 8:
+                      ads_opened += click_slot(page, main_tab, 2, ['Slot 3 (300x250)'], deep_label)
+
+                  if 'slot3_direct' in active and time_left() > 8:
+                      recover_main_tab_if_needed(page)
+                      dl_box = scroll_box(page, "document.querySelector('a[href*=\"asiaso.org\"]')", min_w=80, min_h=24)
+                      if dl_box:
+                          before = set(page.tab_ids)
+                          if click_box(page, dl_box, 'Slot 3 Direct Link'):
+                              opened = handle_ads(page, main_tab, before, long_dwell=(IS_DEEP_RUN and deep_label == 'Slot 3 Direct Link'))
+                              if opened == 0:
+                                  el = page.ele('css:a[href*="asiaso.org"]', timeout=1)
+                                  if el:
+                                      before = set(page.tab_ids)
+                                      el.click()
+                                      opened = handle_ads(page, main_tab, before, long_dwell=(IS_DEEP_RUN and deep_label == 'Slot 3 Direct Link'))
+                              ads_opened += opened
+
+                  s4_labels = [lbl for key, lbl in [('slot4_left', 'Slot 4 Left (160x300)'), ('slot4_right', 'Slot 4 Right (160x600)')] if key in active]
+                  if s4_labels and time_left() > 8:
+                      ads_opened += click_slot(page, main_tab, 3, s4_labels, deep_label)
+
+                  ads_opened += check_social_bar(page, main_tab)
+                  page.run_js("window.scrollTo({top: 0, behavior: 'smooth'});" if random.random() < 0.5 else "window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'});")
+                  time.sleep(random.uniform(1.2, 2.2))
+
+                  min_required = 2 if CLICK_MODE == 'all' else 1
+                  if ads_opened < min_required:
+                      try:
+                          page.get_screenshot(path='debug_failure.png', full_page=True)
+                      except Exception:
+                          page.get_screenshot(path='debug_failure.png')
+          finally:
+              if page:
+                  try:
+                      page.quit()
+                  except Exception:
+                      pass
+              os.system('taskkill /F /IM chrome.exe >nul 2>&1')
+              if proxy_proc:
+                  try:
+                      proxy_proc.terminate()
+                  except Exception:
+                      pass
+
+          elapsed = int(time.time() - START_TIME)
+          min_required = 2 if CLICK_MODE == 'all' else 1
+          if not page_loaded or ads_opened < min_required:
+              print(f'[!] FAILED ({elapsed}s): page_loaded={page_loaded}, ads_opened={ads_opened} (needed >= {min_required}).', flush=True)
+              sys.exit(1)
+
+          print(f'[+] SUCCESS ({elapsed}s): {ads_opened} ad tabs opened & dwelled. VM shutting down.', flush=True)
+
+      - name: Upload Failure Screenshot (Only on Error)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-failure-screenshot
+          path: debug_failure.png
+          if-no-files-found: ignore
