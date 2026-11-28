@@ -1,0 +1,50 @@
+name: Adsterra Human-Like Runner (Free WARP / Direct)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: 'Target landing page URL'
+        required: true
+        default: 'https://regal-sprinkles-1a18fd.netlify.app/'
+      click_mode:
+        description: 'all = click every ad slot | mixed = view all, click 3-5 randomly'
+        required: true
+        default: 'all'
+      network_mode:
+        description: 'warp = free Cloudflare WARP | direct = raw VM IP | proxy = use PROXY_URL secret'
+        required: false
+        default: 'warp'
+
+jobs:
+  run-browser:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Raw VM IP
+        run: curl.exe -s https://api.ipify.org
+
+      - name: Install & Start Free Cloudflare WARP (Proxy Mode)
+        if: ${{ (github.event.inputs.network_mode || 'warp') == 'warp' }}
+        shell: pwsh
+        run: |
+          $warpUrl = "https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi"
+          curl.exe -fsSL -o warp.msi $warpUrl
+          Start-Process msiexec.exe -ArgumentList '/i warp.msi /quiet /norestart ONBOARDING="false"' -Wait
+          Start-Service -Name "CloudflareWARP" -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 4
+
+          $warp = "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"
+          if (-not (Test-Path $warp)) {
+            Write-Host "[!] warp-cli.exe not found; script will fall back to direct mode."
+            exit 0
+          }
+
+          & $warp --accept-tos registration new 2>&1 | Out-Host
+          & $warp --accept-tos mode proxy 2>&1 | Out-Host
+          & $warp --accept-tos proxy port 40000 2>&1 | Out-Host
+          & $warp --accept-tos connect 2>&1 | Out-Host
+
+          for ($i = 0; $i -lt 10; $i++) {$trace = curl.exe -s --max-time 4 --socks5 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace
+            if ($trace -match "warp=on") {
+              Write-Host
